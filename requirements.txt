@@ -1,0 +1,3 @@
+telethon>=1.40,<2
+yt-dlp[default]
+hachoir
