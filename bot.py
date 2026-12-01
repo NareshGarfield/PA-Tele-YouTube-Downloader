@@ -40,6 +40,64 @@ def get_info(url):
         return ydl.extract_info(url, download=False)
 
 
+def stream_size(fmt, duration):
+    """Bytes for one stream: exact if YouTube says, else estimated. None if unknown."""
+    size = fmt.get("filesize") or fmt.get("filesize_approx")
+    if not size and fmt.get("tbr") and duration:
+        size = fmt["tbr"] * 1000 / 8 * duration
+    return int(size) if size else None
+
+
+def estimate_size(info, code):
+    """Approximate final file size for a button code such as mp4:720 or mp3:0."""
+    kind, height = code.split(":")
+    duration = info.get("duration")
+    if kind == "wav":  # uncompressed 16-bit stereo, 48 kHz
+        return int(duration * 192000) if duration else None
+    if kind == "mp3":  # best variable bitrate, about 245 kbps
+        return int(duration * 245000 / 8) if duration else None
+    # yt-dlp lists formats from worst to best, so the last match is the best one
+    formats = info.get("formats", [])
+    has_video = lambda f: f.get("vcodec") not in (None, "none")
+    audio = [f for f in formats
+             if not has_video(f) and f.get("acodec") not in (None, "none")]
+
+    def prefer(items, test):
+        return [f for f in items if test(f)] or items
+
+    if height == "0":
+        if kind == "m4a":
+            audio = prefer(audio, lambda f: f.get("ext") == "m4a")
+        else:
+            audio = prefer(audio, lambda f: f.get("acodec") == "opus")
+        return stream_size(audio[-1], duration) if audio else None
+
+    video = [f for f in formats if has_video(f) and f.get("height") == int(height)]
+    if kind == "webm":
+        video = [f for f in video if f.get("ext") == "webm"]
+        audio = [f for f in audio if f.get("ext") == "webm"]
+    elif kind == "mp4":
+        video = prefer(video, lambda f: str(f.get("vcodec")).startswith(("avc", "h264")))
+        audio = prefer(audio, lambda f: f.get("ext") == "m4a")
+    if not video:
+        return None
+    separate = [f for f in video if f.get("acodec") in (None, "none")]
+    if separate and audio:
+        sizes = [stream_size(separate[-1], duration), stream_size(audio[-1], duration)]
+        return sum(sizes) if all(sizes) else None
+    return stream_size(video[-1], duration)
+
+
+def size_text(size):
+    if not size:
+        return "size unknown"
+    if size >= 1024 ** 3:
+        text = f"~{size / 1024 ** 3:.2f} GB"
+    else:
+        text = f"~{size / 1024 ** 2:.1f} MB"
+    return text + (" ⚠️" if size > LIMIT else "")
+
+
 def choices(info):
     """Map button code -> label, based on what this video really offers."""
     video = [f for f in info.get("formats", [])
@@ -61,7 +119,9 @@ def options(choice, folder):
     opts = {"noplaylist": True, "quiet": True, "max_filesize": LIMIT,
             "outtmpl": str(Path(folder) / "%(title).80B [%(id)s].%(ext)s")}
     if height == "0":
-        opts["format"] = "ba/b"
+        # take the matching source stream when there is one, to avoid re-encoding
+        preferred = {"m4a": "ba[ext=m4a]/", "opus": "ba[acodec=opus]/"}.get(kind, "")
+        opts["format"] = preferred + "ba/b"
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": kind,
                                    "preferredquality": "0"}]
         return opts
@@ -120,10 +180,13 @@ class Bot:
             return
         key, available = secrets.token_hex(4), choices(info)
         self.pending[key] = (url, available)
-        buttons = [Button.inline(label, f"{key}|{code}".encode())
+        buttons = [Button.inline(f"{label} • {size_text(estimate_size(info, code))}",
+                                 f"{key}|{code}".encode())
                    for code, label in list(available.items())[:90]]
-        rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
-        await status.edit(info.get("title", "Choose a format"), buttons=rows)
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        title = info.get("title", "Choose a format")
+        await status.edit(f"{title}\n\nSizes are estimates. ⚠️ = over the 2 GB limit.",
+                          buttons=rows)
 
     async def button(self, event):
         if event.sender_id != self.owner:
